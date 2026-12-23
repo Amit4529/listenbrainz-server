@@ -1,4 +1,5 @@
 import uuid
+from unittest.mock import patch
 
 from sqlalchemy import text
 
@@ -134,6 +135,33 @@ class PlaylistTestCase(IntegrationTestCase):
         ]
         self.assertEqual([str(r.mbid) for r in stored.recordings], expected_mbids)
         self.assertEqual([r.position for r in stored.recordings], [0, 1, 2, 3, 4])
+
+    def test_move_recordings_rolls_back_on_insert_failure(self):
+        playlist = self._create_empty_playlist()
+        recordings = self._make_recordings(RECORDING_MBIDS[:4], self.user_1['id'])
+        db_playlist.add_recordings_to_playlist(self.db_conn, playlist, recordings)
+        before = db_playlist.get_by_mbid(self.db_conn, playlist.mbid)
+
+        with patch.object(db_playlist, "insert_recordings", side_effect=RuntimeError("Insert failed")):
+            with self.assertRaisesRegex(RuntimeError, "Insert failed"):
+                db_playlist.move_recordings(self.db_conn, before, position_from=1, position_to=0, count=2)
+
+        stored = db_playlist.get_by_mbid(self.db_conn, playlist.mbid)
+        self.assertEqual(stored.recordings, before.recordings)
+        self.assertEqual(stored.last_updated, before.last_updated)
+
+    def test_move_recordings_preserves_order_and_duplicates(self):
+        playlist = self._create_empty_playlist()
+        first, second, third = RECORDING_MBIDS[:3]
+        recordings = self._make_recordings([first, second, first, third], self.user_1['id'])
+        db_playlist.add_recordings_to_playlist(self.db_conn, playlist, recordings)
+
+        db_playlist.move_recordings(self.db_conn, playlist, position_from=0, position_to=2, count=2)
+
+        with self.db_conn.engine.connect() as other_conn:
+            stored = db_playlist.get_by_mbid(other_conn, playlist.mbid)
+        self.assertEqual([str(r.mbid) for r in stored.recordings], [first, third, first, second])
+        self.assertEqual([r.position for r in stored.recordings], [0, 1, 2, 3])
 
     def test_create(self):
         playlist_1 = WritablePlaylist(

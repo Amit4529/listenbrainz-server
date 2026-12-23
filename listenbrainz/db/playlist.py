@@ -1229,6 +1229,12 @@ def delete_recordings_from_playlist(db_conn, playlist: model_playlist.Playlist, 
         ValueError: if ``remove_count`` is less than or equal to 0
 
     """
+    _delete_recordings(db_conn, playlist, remove_from, remove_count)
+    set_last_updated(db_conn, playlist.id)
+    db_conn.commit()
+
+
+def _delete_recordings(db_conn, playlist: model_playlist.Playlist, remove_from: int, remove_count: int):
     # If recordings are at the end of the list, just remove them
 
     # If in the middle, find where they are:
@@ -1267,9 +1273,6 @@ def delete_recordings_from_playlist(db_conn, playlist: model_playlist.Playlist, 
                           "position": remove_from + remove_count,
                           "offset": -1 * remove_count}
         db_conn.execute(reorder, reorder_params)
-    # TODO: In move_recordings we call delete and then add, so this is called twice
-    set_last_updated(db_conn, playlist.id)
-    db_conn.commit()
 
 
 def add_recordings_to_playlist(db_conn, playlist: model_playlist.Playlist,
@@ -1290,6 +1293,18 @@ def add_recordings_to_playlist(db_conn, playlist: model_playlist.Playlist,
         The provided playlist with the recordings added
     """
 
+    if position is None:
+        position = len(playlist.recordings)
+
+    recordings = _add_recordings(db_conn, playlist, recordings, position)
+    playlist.recordings = playlist.recordings[0:position] + recordings + playlist.recordings[position:]
+    set_last_updated(db_conn, playlist.id)
+    db_conn.commit()
+    return playlist
+
+
+def _add_recordings(db_conn, playlist: model_playlist.Playlist,
+                    recordings: List[model_playlist.WritablePlaylistRecording], position: int):
     # TODO: Need to check if there are actually recordings in this playlist that aren't declared
     #   - can we just check if there's an exception on insert?
     # TODO: Need unique key on (playlist_id, position) on playlist_recording
@@ -1300,26 +1315,26 @@ def add_recordings_to_playlist(db_conn, playlist: model_playlist.Playlist,
          WHERE playlist_id = :playlist_id
            AND position >= :position
     """)
-    if position is None:
-        position = len(playlist.recordings)
-
     if position < len(playlist.recordings):
         reorder_params = {"playlist_id": playlist.id,
                           "offset": len(recordings),
                           "position": position}
         db_conn.execute(reorder, reorder_params)
-    recordings = insert_recordings(db_conn, playlist.id, recordings, position)
-    playlist.recordings = playlist.recordings[0:position] + recordings + playlist.recordings[position:]
-    set_last_updated(db_conn, playlist.id)
-    db_conn.commit()
-    return playlist
+    return insert_recordings(db_conn, playlist.id, recordings, position)
 
 
 def move_recordings(db_conn, playlist: model_playlist.Playlist, position_from: int, position_to: int, count: int):
-    # TODO: This must be done in a single transaction
-    removed = playlist.recordings[position_from:position_from+count]
-    delete_recordings_from_playlist(db_conn, playlist, position_from, count)
-    add_recordings_to_playlist(db_conn, playlist, removed, position_to)
+    """Move recordings in a single transaction so a failed insert cannot lose tracks."""
+    # insert_recordings assigns new positions and IDs. Keep the original recordings intact on rollback.
+    moved = [r.copy() for r in playlist.recordings[position_from:position_from + count]]
+    try:
+        _delete_recordings(db_conn, playlist, position_from, count)
+        _add_recordings(db_conn, playlist, moved, position_to)
+        set_last_updated(db_conn, playlist.id)
+        db_conn.commit()
+    except BaseException:
+        db_conn.rollback()
+        raise
 
 
 def get_playlist_recordings_metadata(mb_curs, listens_curs, playlist: Playlist) -> Playlist:
